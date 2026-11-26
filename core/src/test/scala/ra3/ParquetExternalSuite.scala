@@ -20,6 +20,9 @@ class ParquetExternalSuite extends munit.FunSuite with WithTempTaskSystem {
   val nestedB64 =
     "UEFSMRUAFSwVMCwVCBUAFQYVBgAAFlQCAAAACAEBAAAAAgAAAAMAAAAEAAAAFQAVaBViLBUOFQAVBhUGAAA0aAgAAAACAAIBBgAEAQYAAAAGBAIBBgQBAAAAdQEFAGEBBQUKKHgBAAAAeQEAAABxFQAVcBVyLBUOFQAVBhUGAAA4bAgAAAACAAIBBgAEAQYAAAAGBAIBBgQCAAAAaGkBBlx5bwMAAABieWUBAAAAegEAAAB3AQAAAHIVAhl8NQAYDWR1Y2tkYl9zY2hlbWEVBAAVAiUCGAJpZCUiADUCGARtc2dzFQIVBgA1BBgEbGlzdBUCADUCGAdlbGVtZW50FQQAFQwlAhgEcm9sZSUAABUMJQIYB2NvbnRlbnQlAAAWCBkcGTwmABwVAhkVABkYAmlkFQIWCBZOFlImCDwYBAQAAAAYBAEAAAAWACgEBAAAABgEAQAAAAAAACYAHBUMGRUAGUgEbXNncwRsaXN0B2VsZW1lbnQEcm9sZRUCFg4WigEWhAEmWjwYAXkYAWE4AXkYAWEAAAAmABwVDBkVABlIBG1zZ3MEbGlzdAdlbGVtZW50B2NvbnRlbnQVAhYOFpIBFpQBJt4BPBgBehgDYnllOAF6GANieWUAAAAWgJQNFggmCAAoBkR1Y2tEQgA1AQAAUEFSMQ=="
 
+  val listB64 =
+    "UEFSMRUAFSwVMCwVCBUAFQYVBgAAFlQCAAAACAEBAAAAAgAAAAMAAAAEAAAAFQAV9AEVVCwVDBUAFQYVBgAAehghAAAAQQYAdgEAAEEBJQR/DHYlAH4BADwKAAAAFAAAAB4AAAAoAAAAFQAV8gEVUiwVChUAFQYVBgAAeRghAAAAQQIAdgEAAEEBJQQfA3YlAH4BADgBAAAAYQEAAABiAQAAAGMVAhmMNQAYDWR1Y2tkYl9zY2hlbWEVBgAVAiUCGAJpZCUiADUCGAJ4cxUCFQYANQQYBGxpc3QVAgAVAiUCGAdlbGVtZW50JSIANQIYAnNzFQIVBgA1BBgEbGlzdBUCABUMJQIYB2VsZW1lbnQlAAAWCBkcGTwmABwVAhkVABkYAmlkFQIWCBZOFlImCDwYBAQAAAAYBAEAAAAWACgEBAAAABgEAQAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZOAJ4cwRsaXN0B2VsZW1lbnQVAhYMFpgCFngmWjwYBCgAAAAYBAoAAAAWBCgEKAAAABgECgAAABERABkcFQAVABUCAAAAJgAcFQwZFQAZOAJzcwRsaXN0B2VsZW1lbnQVAhYKFpYCFnYm0gE8GAFjGAFhFgQoAWMYAWEREQAZHBUAFQAVAgAAABb8BBYIJggWwAIAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGTwcAAAcAAAcAAAAhwEAAFBBUjE="
+
   private def readFixture(b64: String)(implicit
       tsc: ExtendedTaskSystemComponents
   ): Table = {
@@ -129,6 +132,32 @@ class ParquetExternalSuite extends munit.FunSuite with WithTempTaskSystem {
       assertEquals(
         bt.columns(2).toSeq.map(_.toString),
         List("hi", "yo", "bye", "z", "w", "r")
+      )
+    }
+  }
+
+  test("importParquet keeps list-of-primitive columns as JSON without exploding") {
+    withTempTaskSystem { implicit tsc =>
+      val t = readFixture(listB64)
+      assertEquals(t.numRows, 4L)
+      assertEquals(t.colNames.toList, List("id", "xs", "ss"))
+      val bt = t.bufferStream.compile.toList.unsafeRunSync().head
+      assertEquals(
+        bt.columns(0).toSeq.map(_.toString),
+        List("1", "2", "3", "4")
+      )
+      assertEquals(
+        bt.columns(1).toSeq.map(_.toString),
+        List("[10,20,30]", "[]", BufferString.missing.toString, "[40]")
+      )
+      assertEquals(
+        bt.columns(2).toSeq.map(_.toString),
+        List(
+          """["a","b"]""",
+          "[]",
+          BufferString.missing.toString,
+          """["c"]"""
+        )
       )
     }
   }

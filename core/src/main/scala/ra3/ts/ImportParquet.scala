@@ -1,7 +1,13 @@
 package ra3.ts
 
 import ra3.*
-import _root_.parquet.{Parquet, ParquetReader, ReadColumn}
+import _root_.parquet.{
+  Parquet,
+  ParquetReader,
+  ReadColumn,
+  AssembledColumn,
+  AssembledTable
+}
 import tasks.*
 import tasks.jsonitersupport.*
 import com.github.plokhotnyuk.jsoniter_scala.macros.*
@@ -114,15 +120,21 @@ private[ra3] object ImportParquet {
       maxSegmentLength: Int
   )(implicit tsc: ComputationEnvironment): IO[Table] = {
     file.bytes.flatMap { byteVector =>
-      buildTable(
-        Parquet.assembleAuto(byteVector.toArray),
-        name,
-        maxSegmentLength
-      )
+      val bytes = byteVector.toArray
+      val footer = Parquet.readFooter(bytes)
+      val leaves = Parquet.leaves(Parquet.buildTree(footer.schema))
+      val listLeavesByRoot = leaves.filter(_.maxRep >= 1).groupBy(_.path.head)
+      val canNest = listLeavesByRoot.forall { case (_, ls) =>
+        ls.length == 1 && ls.forall(_.maxRep == 1)
+      }
+      if (canNest)
+        buildTable(Parquet.assembleNested(bytes), name, maxSegmentLength)
+      else
+        buildTableFlat(Parquet.assembleAuto(bytes), name, maxSegmentLength)
     }.logElapsed
   }
 
-  private[ra3] def buildTable(
+  private[ra3] def buildTableFlat(
       cols: Vector[ReadColumn],
       name: String,
       maxSegmentLength: Int
@@ -135,6 +147,135 @@ private[ra3] object ImportParquet {
     ).map { taggedCols =>
       Table(taggedCols.toVector, cols.map(_.name).toVector, name, None)
     }
+  }
+
+  private[ra3] def buildTable(
+      assembled: AssembledTable,
+      name: String,
+      maxSegmentLength: Int
+  )(implicit tsc: ComputationEnvironment): IO[Table] = {
+    val numRows = assembled.numRows
+    IO.parSequenceN(math.min(32, math.max(1, assembled.columns.size)))(
+      assembled.columns.zipWithIndex.toList.map { case (col, colIdx) =>
+        col match {
+          case AssembledColumn.Flat(rc) =>
+            buildColumn(rc, name, colIdx, maxSegmentLength, numRows)
+          case l: AssembledColumn.Listed =>
+            buildListColumn(l, name, colIdx, maxSegmentLength, numRows)
+        }
+      }
+    ).map { taggedCols =>
+      Table(
+        taggedCols.toVector,
+        assembled.columns.map(_.name).toVector,
+        name,
+        None
+      )
+    }
+  }
+
+  private def buildListColumn(
+      listed: AssembledColumn.Listed,
+      name: String,
+      colIdx: Int,
+      maxSegmentLength: Int,
+      numRows: Int
+  )(implicit tsc: ComputationEnvironment): IO[TaggedColumn] = {
+    val encoded = jsonEncodeList(listed, numRows)
+    val numSeg =
+      if (numRows == 0) 1
+      else (numRows + maxSegmentLength - 1) / maxSegmentLength
+    val segIOs = (0 until numSeg).toList.map { segIdx =>
+      val from = segIdx * maxSegmentLength
+      val to = math.min(numRows, from + maxSegmentLength)
+      val slice = java.util.Arrays.copyOfRange(encoded, from, to)
+      ColumnTag.StringTag.toSegment(
+        BufferString(slice),
+        LogicalPath(name, None, segIdx, colIdx)
+      )
+    }
+    IO.parSequenceN(32)(segIOs).map { segs =>
+      ColumnTag.StringTag.makeTaggedColumn(
+        ColumnTag.StringTag.makeColumn(segs.toVector)
+      )
+    }
+  }
+
+  private[ra3] def jsonEncodeList(
+      listed: AssembledColumn.Listed,
+      numRows: Int
+  ): Array[CharSequence] = {
+    val out = Array.ofDim[CharSequence](numRows)
+    val offsets = listed.offsets
+    val present = listed.present
+    val child = listed.child
+    var p = 0
+    while (p < numRows) {
+      if (!present(p)) out(p) = BufferString.missing
+      else {
+        val sb = new java.lang.StringBuilder()
+        sb.append('[')
+        var k = offsets(p)
+        val end = offsets(p + 1)
+        var first = true
+        while (k < end) {
+          if (!first) sb.append(',')
+          first = false
+          appendElem(sb, child, k)
+          k += 1
+        }
+        sb.append(']')
+        out(p) = sb.toString
+      }
+      p += 1
+    }
+    out
+  }
+
+  private def appendElem(
+      sb: java.lang.StringBuilder,
+      child: ReadColumn,
+      i: Int
+  ): Unit = child match {
+    case c: ReadColumn.Ints =>
+      if (c.nulls(i)) sb.append("null") else sb.append(c.values(i))
+    case c: ReadColumn.Longs =>
+      if (c.nulls(i)) sb.append("null") else sb.append(c.values(i))
+    case c: ReadColumn.Doubles =>
+      val v = c.values(i)
+      if (c.nulls(i) || v.isNaN || v.isInfinite) sb.append("null")
+      else sb.append(v)
+    case c: ReadColumn.Strings =>
+      if (c.nulls(i)) sb.append("null") else appendJsonString(sb, c.values(i))
+  }
+
+  private def appendJsonString(
+      sb: java.lang.StringBuilder,
+      s: String
+  ): Unit = {
+    sb.append('"')
+    var i = 0
+    while (i < s.length) {
+      val ch = s.charAt(i)
+      ch match {
+        case '"'  => sb.append("\\\"")
+        case '\\' => sb.append("\\\\")
+        case '\n' => sb.append("\\n")
+        case '\r' => sb.append("\\r")
+        case '\t' => sb.append("\\t")
+        case '\b' => sb.append("\\b")
+        case '\f' => sb.append("\\f")
+        case _ if ch < ' ' =>
+          sb.append("\\u")
+          val hex = Integer.toHexString(ch.toInt)
+          var z = hex.length
+          while (z < 4) { sb.append('0'); z += 1 }
+          sb.append(hex)
+        case _ => sb.append(ch)
+      }
+      i += 1
+    }
+    sb.append('"')
   }
 
   // $COVERAGE-OFF$
