@@ -208,10 +208,13 @@ object TableExpr {
       A <: ReturnValueTuple[N, V]
   ](
       arg0: TableExpr.Ident[I],
-      elementwise: ra3.lang.Expr[A]
+      elementwise: ra3.lang.Expr[A],
+      limitRows: Option[Int]
   ) extends TableExpr[NamedTuple[N, V]] {
 
     def where(i: Expr[ra3.I32Var]) = copy(elementwise = elementwise.where(i))
+
+    def limit(i: Int) = copy(limitRows = Some(i))
 
     protected val tags: Set[KeyTag] = arg0.tags
 
@@ -232,7 +235,8 @@ object TableExpr {
                 DelayedTableSchema(
                   Map(arg0.key -> (table.uniqueId, table.colNames))
                 )
-              )
+              ),
+              limitRows
             )
             .map(t => TableValue(t))
 

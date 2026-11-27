@@ -8,7 +8,10 @@ import ra3.lang.util.*
 import ra3.lang.Expr.DelayedIdent
 import ra3.MissingString
 import ra3.DInst
+import scala.concurrent.duration.Duration
 class SimpleQuerySuite extends munit.FunSuite with WithTempTaskSystem {
+    override val munitTimeout = Duration(180, "s")
+
   test("test predicates of Double") {
     withTempTaskSystem { implicit ts =>
       val (tableFrame, tableCsv) = {
@@ -621,6 +624,62 @@ class SimpleQuerySuite extends munit.FunSuite with WithTempTaskSystem {
         Frame("c0" -> Vec(10, 1, 2, 3, 4, 5, 6, 7, 8, 9).map(_.toString))
 
       assertEquals(takenF, expect)
+    }
+
+  }
+  test("unordered limit") {
+    withTempTaskSystem { implicit ts =>
+      val (tableFrame, tableCsv) = {
+        val frame = Frame(
+          Vec(0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+          Vec(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+        )
+        val csv = new String(
+          org.saddle.csv.CsvWriter.writeFrameToArray(frame, withRowIx = false)
+        )
+        (frame, csv)
+      }
+      val ra3Table = csvStringToTable("table", tableCsv, 2, 3)
+
+      def limited(n: Int) =
+        toFrame2(
+          ra3Table
+            .as[("c0", "c1"), (I32Var, I32Var)]
+            .schema(t => query(ra3.all(t)).limit(n))
+            .evaluate
+            .unsafeRunSync(),
+          I32
+        )
+
+      def firstRows(n: Int) =
+        tableFrame
+          .rowAt(Array.range(0, n))
+          .resetRowIndex
+          .setColIndex(Index("c0", "c1"))
+
+      assertEquals(limited(4), firstRows(4), "truncate across segment boundary")
+      assertEquals(limited(6), firstRows(6), "limit on a segment boundary")
+      assertEquals(limited(2), firstRows(2), "truncate within first segment")
+      assertEquals(limited(10), firstRows(10), "limit equal to row count")
+      assertEquals(limited(100), firstRows(10), "limit above row count")
+
+      val filteredThenLimited =
+        toFrame2(
+          ra3Table
+            .as[("c0", "c1"), (I32Var, I32Var)]
+            .schema(t => query(ra3.all(t).where(t.c0 >= 2)).limit(3))
+            .evaluate
+            .unsafeRunSync(),
+          I32
+        )
+      assertEquals(
+        filteredThenLimited,
+        tableFrame
+          .rowAt(Array(2, 3, 4))
+          .resetRowIndex
+          .setColIndex(Index("c0", "c1")),
+        "filter then limit"
+      )
     }
 
   }

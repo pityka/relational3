@@ -382,7 +382,7 @@ package object ra3 {
       tables.size == 1,
       s"0 or more than 1 tables referenced in this query $prg"
     )
-    ra3.tablelang.TableExpr.SimpleQuery(tables.head, prg)
+    ra3.tablelang.TableExpr.SimpleQuery(tables.head, prg, None)
   }
 
   /** Count query consisting of elementwise (row-wise) filter and counting those

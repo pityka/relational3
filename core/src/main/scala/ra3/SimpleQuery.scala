@@ -12,7 +12,8 @@ private[ra3] object SimpleQuery {
 
   private[ra3] case class WhereInput(
       self: Table,
-      program: ra3.lang.runtime.Expr
+      program: ra3.lang.runtime.Expr,
+      limit: Option[Int]
   )
   private[ra3] object WhereInput {
     implicit val codec: JsonValueCodec[WhereInput] = JsonCodecMaker.make
@@ -26,16 +27,20 @@ private[ra3] object SimpleQuery {
     implicit val codec: JsonValueCodec[CountInput] = JsonCodecMaker.make
   }
 
-  private def whereImpl(self: Table, program: ra3.lang.runtime.Expr)(implicit
+  private def whereImpl(
+      self: Table,
+      program: ra3.lang.runtime.Expr,
+      limit: Option[Int]
+  )(implicit
       tsc: ExtendedTaskSystemComponents
   ): IO[Table] = {
     val nSegments = self.columns.head.segments.size
     ts.MakeUniqueId
       .queue(self, "where-" + program.hash, Nil)
       .flatMap { name =>
-        IO.parTraverseN(math.min(32, nSegments))(
-          (0 until nSegments).toList
-        ) { segmentIdx =>
+        def runSegment(
+            segmentIdx: Int
+        ): IO[Seq[(TaggedSegment, String)]] =
           ts.SimpleQuery.queue(
             input = self.columns
               .map(c => (c.tag.makeTaggedSegment(c.segments(segmentIdx))))
@@ -53,29 +58,99 @@ private[ra3] object SimpleQuery {
             outputPath = LogicalPath(name, None, segmentIdx, 0),
             groupMap = None
           )
-        }.map(segments =>
-          segments.transpose.map { case segments =>
-            val tag = segments.head._1.tag
+
+        def assemble(
+            perSegment: List[Seq[(TaggedSegment, String)]],
+            uniqueId: String,
+            partitions: Option[PartitionData]
+        ): Table = {
+          val columns = perSegment.transpose.map { segmentsOfColumn =>
+            val tag = segmentsOfColumn.head._1.tag
             val col =
               tag.makeTaggedColumn(
                 tag.makeColumn(
-                  segments
+                  segmentsOfColumn
                     .map(_._1)
                     .toVector
                     .asInstanceOf[Vector[tag.SegmentType]]
                 )
               )
-            val name = segments.head._2
-            (col, name)
+            (col, segmentsOfColumn.head._2)
           }
-        ).map(columns =>
           Table(
             columns.map(_._1).toVector,
             columns.map(_._2).toVector,
-            name,
-            self.partitions
+            uniqueId,
+            partitions
           )
-        )
+        }
+
+        limit match {
+          case None =>
+            IO.parTraverseN(math.min(32, nSegments))(
+              (0 until nSegments).toList
+            )(runSegment)
+              .map(perSegment => assemble(perSegment, name, self.partitions))
+          case Some(requestedLimit) =>
+            val limitedName = name + "-limit-" + requestedLimit
+            def truncate(
+                segmentIdx: Int,
+                cols: Seq[(TaggedSegment, String)],
+                rowsToKeep: Int
+            ): IO[Seq[(TaggedSegment, String)]] =
+              IO.parTraverseN(math.min(32, cols.size))(
+                cols.zipWithIndex.toList
+              ) { case ((taggedSegment, columnName), columnIdx) =>
+                taggedSegment.tag
+                  .buffer(taggedSegment.segment)
+                  .map(buffer =>
+                    taggedSegment.tag.take(buffer, Slice(0, rowsToKeep))
+                  )
+                  .flatMap(truncated =>
+                    ra3.ts.MakeSegmentFromBuffer
+                      .queue(
+                        truncated,
+                        LogicalPath(limitedName, None, segmentIdx, columnIdx)
+                      )
+                      .map(segment =>
+                        (
+                          taggedSegment.tag.makeTaggedSegment(
+                            segment.asInstanceOf[taggedSegment.tag.SegmentType]
+                          ): TaggedSegment,
+                          columnName
+                        )
+                      )
+                  )
+              }
+            def collect(
+                remaining: Long,
+                segmentIdx: Int,
+                acc: List[Seq[(TaggedSegment, String)]]
+            ): IO[List[Seq[(TaggedSegment, String)]]] =
+              if (segmentIdx >= nSegments || (remaining <= 0L && acc.nonEmpty))
+                IO.pure(acc.reverse)
+              else
+                runSegment(segmentIdx).flatMap { cols =>
+                  val producedRows =
+                    cols.headOption
+                      .map(_._1.segment.numElems.toLong)
+                      .getOrElse(0L)
+                  if (producedRows <= remaining)
+                    collect(
+                      remaining - producedRows,
+                      segmentIdx + 1,
+                      cols :: acc
+                    )
+                  else
+                    truncate(
+                      segmentIdx,
+                      cols,
+                      math.max(0L, remaining).toInt
+                    ).map(truncated => (truncated :: acc).reverse)
+                }
+            collect(requestedLimit.toLong, 0, Nil)
+              .map(perSegment => assemble(perSegment, limitedName, None))
+        }
       }
       .logElapsed
   }
@@ -124,7 +199,7 @@ private[ra3] object SimpleQuery {
 
   val whereTask =
     ParentTask[WhereInput, Table]("simpleQueryWhere", 1) { input =>
-      implicit cxt => whereImpl(input.self, input.program)
+      implicit cxt => whereImpl(input.self, input.program, input.limit)
     }
 
   val countTask =
@@ -132,10 +207,14 @@ private[ra3] object SimpleQuery {
       implicit cxt => countImpl(input.self, input.program)
     }
 
-  def simpleQuery(self: Table, program: ra3.lang.runtime.Expr)(implicit
+  def simpleQuery(
+      self: Table,
+      program: ra3.lang.runtime.Expr,
+      limit: Option[Int]
+  )(implicit
       tsc: ExtendedTaskSystemComponents
   ): IO[Table] =
-    whereTask(WhereInput(self, program))
+    whereTask(WhereInput(self, program, limit))
 
   def simpleQueryCount(self: Table, program: ra3.lang.runtime.Expr)(implicit
       tsc: ExtendedTaskSystemComponents

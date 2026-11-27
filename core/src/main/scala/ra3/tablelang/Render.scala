@@ -334,8 +334,9 @@ private[ra3] object Render {
         }
         val rLet = s"let ${render(Ident(name), 0, tags :+ name.s)} = "
         f"${padInt}$rLet$rAssigned\n$padInt${render(body, indent, tags :+ name.s)}"
-      case SimpleQuery(arg0, elementwise) =>
-        f"QUERY FROM ${render(arg0, 0, tags)} with ${render(elementwise, tags)}"
+      case SimpleQuery(arg0, elementwise, limitRows) =>
+        val limitSuffix = limitRows.map(n => s" LIMIT $n").getOrElse("")
+        f"QUERY FROM ${render(arg0, 0, tags)} with ${render(elementwise, tags)}$limitSuffix"
       case SimpleQueryCount(arg0, elementwise) =>
         f"COUNT FROM ${render(arg0, 0, tags)} with $elementwise"
       case Tap(arg0, _, _) => render(arg0, indent, tags)
